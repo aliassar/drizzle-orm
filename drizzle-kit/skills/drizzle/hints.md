@@ -71,7 +71,7 @@ The unresolved item for a `confirm_data_loss` carries a `reason` (and, for `type
 |--------|------------------|---------|----------------|
 | `non_empty` | `table`, `column`, `schema`, `view`, `primary_key` | Target entity has ≥1 row (a `column`: ≥1 non-null value); drop will lose data | — |
 | `table_recreate` | `add_not_null` (sqlite / turso only) | Adding the `NOT NULL` column has no in-place path on SQLite, so confirming wipes all rows and recreates the table | — |
-| `type_change` | `column` | Existing column SQL type changes (e.g. mysql / singlestore `ALTER COLUMN`) | `{ from: string, to: string }` |
+| `type_change` | `column` | Existing column SQL type changes (mysql / singlestore: any `ALTER COLUMN` type change; postgresql: a cast that can round or cut the values of a column with ≥1 non-null value) | `{ from: string, to: string }` |
 
 ## Resolution loop
 

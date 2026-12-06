@@ -20,6 +20,7 @@ import { interimToDDL } from '../../dialects/postgres/ddl';
 import { ddlDiff } from '../../dialects/postgres/diff';
 import { fromDrizzleSchema } from '../../dialects/postgres/drizzle';
 import type { SchemaSource } from '../../dialects/postgres/drizzle';
+import { isLossyTypeChange } from '../../dialects/postgres/grammar';
 import { unsupportedProcedureKey } from '../../dialects/postgres/procedures/model';
 import type { JsonStatement } from '../../dialects/postgres/statements';
 import { prepareEntityFilter } from '../../dialects/pull-utils';
@@ -42,11 +43,13 @@ import {
 	ProgressView,
 } from '../views';
 import {
+	changeColumnTypeWarning,
 	dropColumnWarning,
 	dropPrimaryKeyWarning,
 	dropSchemaWarning,
 	dropTableWarning,
 	dropViewWarning,
+	nameWithRename,
 	tableNamesBeforeRenames,
 } from './warnings';
 
@@ -205,6 +208,7 @@ export const suggestions = async (db: DB, jsonStatements: JsonStatement[], hints
 		tables: jsonStatements.filter((it) => it.type === 'rename_table'),
 		moves: jsonStatements.filter((it) => it.type === 'move_table'),
 	}, quoteTable);
+	const columnRenames = jsonStatements.filter((it) => it.type === 'rename_column');
 
 	const filtered = jsonStatements.filter((it) => {
 		// TODO: discussion -
@@ -296,6 +300,40 @@ export const suggestions = async (db: DB, jsonStatements: JsonStatement[], hints
 				hints.pushMissingHint({ type: 'confirm_data_loss', kind: 'schema', entity, reason: 'non_empty' });
 			} else {
 				grouped.push({ hint: dropSchemaWarning(quote(statement.name), count) });
+			}
+			continue;
+		}
+
+		// A type change that can round or cut the stored values. Postgres runs the cast without an error.
+		if (statement.type === 'alter_column' && statement.diff.type && !statement.isEnum && !statement.wasEnum) {
+			const { from, to } = statement.diff.type;
+			if (statement.to.generated || !isLossyTypeChange(from, to)) continue;
+
+			const column = statement.to;
+			const table = { schema: column.schema, name: column.table };
+			const entity = [column.schema, column.table, column.name] as const;
+			if (hints.matchConfirm('column', entity)) continue;
+			const rename = columnRenames.find((it) =>
+				it.to.schema === column.schema && it.to.table === column.table && it.to.name === column.name
+			);
+			const name = rename?.from.name ?? column.name;
+			const res = await db.query(
+				`select 1 from ${identifier(table, 'kept')} where ${quote(name)} is not null limit 1`,
+			);
+			if (res.length === 0) continue;
+
+			if (useHints) {
+				hints.pushMissingHint({
+					type: 'confirm_data_loss',
+					kind: 'column',
+					entity,
+					reason: 'type_change',
+					reason_details: { from, to },
+				});
+			} else {
+				grouped.push({
+					hint: changeColumnTypeWarning(nameWithRename(quote(name), quote(column.name)), label(table), from, to),
+				});
 			}
 			continue;
 		}

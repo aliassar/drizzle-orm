@@ -327,6 +327,117 @@ test('alter text type to enum type', async () => {
 	expect(res[0].column1).not.toBe(null);
 });
 
+// https://github.com/drizzle-team/drizzle-orm/issues/6753
+test('push warns about type changes that round or cut stored values', async () => {
+	const schema1 = {
+		table: pgTable('t', {
+			id: integer().primaryKey(),
+			amount: numeric({ precision: 10, scale: 2 }),
+			at: timestamp(),
+			ratio: doublePrecision(),
+			code: varchar({ length: 255 }),
+		}),
+	};
+	const schema2 = {
+		table: pgTable('t', {
+			id: integer().primaryKey(),
+			amount: numeric({ precision: 10, scale: 0 }),
+			at: timestamp({ precision: 0 }),
+			ratio: real(),
+			code: varchar({ length: 3 }),
+		}),
+	};
+
+	await push({ db, to: schema1 });
+	await db.query(
+		`insert into "t" values (1, 12.75, '2026-01-05 10:00:00.987654', 0.123456789012345, 'abcdef');`,
+	);
+
+	const { hints } = await push({ db, to: schema2 });
+
+	expect(hints).toStrictEqual([
+		{ hint: `You're about to change "amount" column type in "t" table from numeric(10,2) to numeric(10,0)` },
+		{ hint: `You're about to change "at" column type in "t" table from timestamp to timestamp(0)` },
+		{ hint: `You're about to change "ratio" column type in "t" table from double precision to real` },
+		{ hint: `You're about to change "code" column type in "t" table from varchar(255) to varchar(3)` },
+	]);
+});
+
+test('push does not warn about type changes that keep stored values', async () => {
+	const schema1 = {
+		table: pgTable('t', {
+			id: integer().primaryKey(),
+			amount: numeric({ precision: 10, scale: 2 }),
+			at: timestamp({ precision: 0 }),
+			ratio: real(),
+			code: varchar({ length: 3 }),
+			counter: integer(),
+		}),
+	};
+	const schema2 = {
+		table: pgTable('t', {
+			id: integer().primaryKey(),
+			amount: numeric({ precision: 12, scale: 4 }),
+			at: timestamp(),
+			ratio: doublePrecision(),
+			code: text(),
+			counter: bigint({ mode: 'number' }),
+		}),
+	};
+
+	await push({ db, to: schema1 });
+	await db.query(`insert into "t" values (1, 12.75, '2026-01-05 10:00:01', 0.5, 'abc', 7);`);
+
+	const { sqlStatements, hints } = await push({ db, to: schema2 });
+
+	expect(sqlStatements).toHaveLength(5);
+	expect(hints).toStrictEqual([]);
+});
+
+test('push does not warn about a lossy type change of a column without values', async () => {
+	const schema1 = {
+		table: pgTable('t', { id: integer().primaryKey(), amount: numeric({ precision: 10, scale: 2 }) }),
+	};
+	const schema2 = {
+		table: pgTable('t', { id: integer().primaryKey(), amount: numeric({ precision: 10, scale: 0 }) }),
+	};
+
+	await push({ db, to: schema1 });
+	await db.query(`insert into "t" ("id") values (1);`);
+
+	const { sqlStatements, hints } = await push({ db, to: schema2 });
+
+	expect(sqlStatements).toStrictEqual([
+		'ALTER TABLE "t" ALTER COLUMN "amount" SET DATA TYPE numeric(10,0) USING "amount"::numeric(10,0);',
+	]);
+	expect(hints).toStrictEqual([]);
+});
+
+test('push warns about a lossy type change of a renamed column in a renamed table', async () => {
+	const schema1 = {
+		table: pgTable('t', { id: integer().primaryKey(), amount: numeric({ precision: 10, scale: 2 }) }),
+	};
+	const schema2 = {
+		table: pgTable('t2', { id: integer().primaryKey(), total: numeric({ precision: 10, scale: 0 }) }),
+	};
+
+	await push({ db, to: schema1 });
+	await db.query(`insert into "t" values (1, 12.75);`);
+
+	const { hints } = await push({
+		db,
+		to: schema2,
+		renames: ['public.t->public.t2', 'public.t2.amount->public.t2.total'],
+	});
+
+	expect(hints).toStrictEqual([
+		{
+			hint:
+				`You're about to change "amount" (would become "total") column type in "t" (would become "t2") table from numeric(10,2) to numeric(10,0)`,
+		},
+	]);
+});
+
 // https://github.com/drizzle-team/drizzle-orm/issues/3589
 // After discussion it was decided to postpone this feature
 test.skipIf(postponed)('alter integer type to text type with fk constraints', async () => {

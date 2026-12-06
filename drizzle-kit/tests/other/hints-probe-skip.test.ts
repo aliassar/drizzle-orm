@@ -323,3 +323,46 @@ test('rename hints resolve orders to orders1 before probes so no stale orders1 s
 		expect(unresolved(suggestionHints)).toStrictEqual([]);
 	});
 });
+
+test('json mode records a type_change confirm only for a lossy type change of a column with values', async () => {
+	await runWithCliContext({ output: 'json', interactive: false }, async () => {
+		const ddlFrom = createDDL();
+		ddlFrom.tables.push({ schema: 'public', name: 'orders', isRlsEnabled: false });
+		ddlFrom.columns.push(column('orders', 'amount', 'public', { type: 'numeric(10,2)' }));
+		ddlFrom.columns.push(column('orders', 'code', 'public', { type: 'varchar(3)' }));
+
+		const ddlTo = createDDL();
+		ddlTo.tables.push({ schema: 'public', name: 'orders', isRlsEnabled: false });
+		ddlTo.columns.push(column('orders', 'amount', 'public', { type: 'numeric(10,0)' }));
+		ddlTo.columns.push(column('orders', 'code', 'public', { type: 'varchar(10)' }));
+
+		const { statements } = await runPushDiff(ddlFrom, ddlTo);
+		const { db, queries } = createDb(async () => [{}]);
+		const hints = new HintsHandler();
+
+		const result = await suggestions(db, statements, hints);
+
+		expect(result).toStrictEqual([]);
+		expect(queries).toStrictEqual(['select 1 from "orders" where "amount" is not null limit 1']);
+		expect(unresolved(hints)).toStrictEqual([
+			{
+				type: 'confirm_data_loss',
+				kind: 'column',
+				entity: ['public', 'orders', 'amount'],
+				reason: 'type_change',
+				reason_details: { from: 'numeric(10,2)', to: 'numeric(10,0)' },
+			},
+		]);
+
+		const confirmed = new HintsHandler([
+			{ type: 'confirm_data_loss', kind: 'column', entity: ['public', 'orders', 'amount'] as const },
+		]);
+		const { db: confirmedDb, queries: confirmedQueries } = createDb(async (sql) => {
+			throw new Error(`probe should have been skipped: ${sql}`);
+		});
+
+		expect(await suggestions(confirmedDb, statements, confirmed)).toStrictEqual([]);
+		expect(confirmedQueries).toStrictEqual([]);
+		expect(unresolved(confirmed)).toStrictEqual([]);
+	});
+});

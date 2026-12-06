@@ -2127,6 +2127,83 @@ export const mapSerialToInt = (type: string) => {
 	}
 };
 
+// `digits` is the count of significant decimal digits that the type keeps exactly, and `scale` is the count of
+// digits after the decimal point. A float keeps any fraction, but only a few digits.
+type CastValue =
+	| { kind: 'number'; float: boolean; digits: number; scale: number }
+	| { kind: 'datetime'; part: 'timestamp' | 'time' | 'interval' | 'date'; precision: number }
+	| { kind: 'string'; length: number };
+
+const castValueOf = (type: string): CastValue | null => {
+	const match = type.replaceAll('[]', '').trim().toLowerCase().match(
+		/^([a-z ]+?)\s*(?:\(\s*(-?\d+)\s*(?:,\s*(-?\d+)\s*)?\))?(?:\s+with(?:out)? time zone)?$/,
+	);
+	if (!match) return null;
+
+	const [, name, first, second] = match;
+	const arg = first === undefined ? null : Number(first);
+	switch (name) {
+		case 'smallint':
+		case 'smallserial':
+			return { kind: 'number', float: false, digits: 5, scale: 0 };
+		case 'integer':
+		case 'int':
+		case 'serial':
+			return { kind: 'number', float: false, digits: 10, scale: 0 };
+		case 'bigint':
+		case 'bigserial':
+			return { kind: 'number', float: false, digits: 19, scale: 0 };
+		case 'real':
+			return { kind: 'number', float: true, digits: 6, scale: Infinity };
+		case 'double precision':
+			return { kind: 'number', float: true, digits: 15, scale: Infinity };
+		case 'numeric':
+		case 'decimal':
+			return arg === null
+				? { kind: 'number', float: false, digits: Infinity, scale: Infinity }
+				: { kind: 'number', float: false, digits: arg, scale: Number(second ?? 0) };
+		case 'timestamp':
+		case 'time':
+		case 'interval':
+			return { kind: 'datetime', part: name, precision: arg ?? 6 };
+		case 'date':
+			return { kind: 'datetime', part: 'date', precision: 0 };
+		case 'text':
+			return { kind: 'string', length: Infinity };
+		case 'varchar':
+		case 'character varying':
+			return { kind: 'string', length: arg ?? Infinity };
+		case 'char':
+		case 'character':
+			return { kind: 'string', length: arg ?? 1 };
+		default:
+			return null;
+	}
+};
+
+// Tells whether `SET DATA TYPE ... USING column::type` can change stored values without an error: it rounds
+// numbers, cuts fractional seconds or the time of a timestamp, or cuts strings. A smaller integer type or a
+// smaller numeric precision is not lossy here, because Postgres refuses a value that does not fit.
+export const isLossyTypeChange = (from: string, to: string): boolean => {
+	const before = castValueOf(from);
+	const after = castValueOf(to);
+	if (!before || !after) return false;
+
+	if (before.kind === 'number' && after.kind === 'number') {
+		return after.float ? before.digits > after.digits : before.scale > after.scale;
+	}
+
+	if (before.kind === 'datetime' && after.kind === 'datetime') {
+		return after.precision < before.precision || (before.part === 'timestamp' && after.part !== 'timestamp');
+	}
+
+	if (before.kind === 'string' && after.kind === 'string') {
+		return after.length < before.length;
+	}
+
+	return false;
+};
+
 // map all to utc with saving precision
 function formatTimestampTz(date: string) {
 	if (!isTimestamp(date)) return date;
